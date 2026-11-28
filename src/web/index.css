@@ -1,0 +1,101 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root,
+.theme-dark {
+  --app: #041c0f;
+  --card: #0a2a19;
+  --card-hover: #103a24;
+  --border-card: #1b4a30;
+  --border-btn: #2a5c3e;
+  --txt-primary: #eaf7ef;
+  --txt-secondary: #b8d6c4;
+  --txt-muted: #7fa592;
+  --btn-primary: #1e7e48;
+  --btn-primary-hover: #25935a;
+  --btn-primary-text: #ffffff;
+  --glow: #2fbf71;
+  --danger: #e05252;
+  --warn: #e0a952;
+}
+
+.theme-light {
+  --app: #f4f7f5;
+  --card: #ffffff;
+  --card-hover: #f0f6f2;
+  --border-card: #d7e3db;
+  --border-btn: #bfd2c7;
+  --txt-primary: #12261b;
+  --txt-secondary: #375247;
+  --txt-muted: #6a8578;
+  --btn-primary: #1e7e48;
+  --btn-primary-hover: #18693c;
+  --btn-primary-text: #ffffff;
+  --glow: #1e7e48;
+  --danger: #c0392b;
+  --warn: #b7791f;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--app);
+  color: var(--txt-primary);
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+    sans-serif;
+}
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--border-card);
+  border-radius: 0.75rem;
+}
+
+.btn-primary {
+  background: var(--btn-primary);
+  color: var(--btn-primary-text);
+  border-radius: 0.5rem;
+  padding: 0.55rem 1rem;
+  font-weight: 600;
+  transition: background 150ms ease;
+}
+.btn-primary:hover:not(:disabled) {
+  background: var(--btn-primary-hover);
+}
+.btn-primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn-ghost {
+  border: 1px solid var(--border-btn);
+  color: var(--txt-secondary);
+  border-radius: 0.5rem;
+  padding: 0.5rem 0.9rem;
+  font-weight: 500;
+  background: transparent;
+  transition: border-color 150ms ease, color 150ms ease;
+}
+.btn-ghost:hover:not(:disabled) {
+  border-color: var(--glow);
+  color: var(--txt-primary);
+}
+
+.input {
+  width: 100%;
+  background: var(--app);
+  border: 1px solid var(--border-card);
+  border-radius: 0.5rem;
+  padding: 0.55rem 0.75rem;
+  color: var(--txt-primary);
+  outline: none;
+}
+.input:focus {
+  border-color: var(--glow);
+}
