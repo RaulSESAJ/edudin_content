@@ -6,6 +6,7 @@ import {
   Param,
   ParseUUIDPipe,
   Post,
+  Req,
   Res,
   UploadedFile,
   UseInterceptors,
@@ -13,10 +14,11 @@ import {
 import { FileInterceptor } from "@nestjs/platform-express";
 import { diskStorage } from "multer";
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import type { Response } from "express";
+import type { Request, Response } from "express";
 import { MediaService, kindFromMime } from "./media.service";
+import { BundleService } from "./bundle.service";
 import { STORAGE_DIR } from "./storage.config";
 import { Public } from "../auth/public.decorator";
 
@@ -52,9 +54,28 @@ const EXT_BY_KIND: Record<string, string> = {
 
 const MAX_BYTES = 500 * 1024 * 1024; // 500 MB (video/PDF)
 
+/**
+ * Los ZIP se guardan primero en `storage/tmp/` y BundleService los
+ * descomprime. No comparten el diskStorage de los medios porque el destino
+ * final no depende del tipo detectado sino del proceso de instalacion.
+ */
+const bundleStorage = diskStorage({
+  destination: (_req, _file, cb) => {
+    const dir = join(STORAGE_DIR, "tmp");
+    mkdirSync(dir, { recursive: true });
+    cb(null, dir);
+  },
+  filename: (_req, file, cb) => {
+    cb(null, `${randomUUID()}${file.originalname.toLowerCase().endsWith(".zip") ? ".zip" : ".bin"}`);
+  },
+});
+
 @Controller("media")
 export class MediaController {
-  constructor(private readonly media: MediaService) {}
+  constructor(
+    private readonly media: MediaService,
+    private readonly bundles: BundleService,
+  ) {}
 
   /** Sube un binario. Devuelve el asset registrado + su URL publica. */
   @Post("upload")
@@ -102,6 +123,73 @@ export class MediaController {
     };
   }
 
+  /**
+   * Instala un paquete ZIP como bundle (juego/cuestionario autocontenido).
+   * El ZIP debe traer `index.html` en la raiz (o dentro de un unico
+   * directorio envolvente). Se valida y descomprime en storage/bundles/<uuid>/.
+   */
+  @Post("bundle")
+  @UseInterceptors(
+    FileInterceptor("file", {
+      storage: bundleStorage,
+      limits: { fileSize: MAX_BYTES },
+    }),
+  )
+  async uploadBundle(@UploadedFile() file?: Express.Multer.File) {
+    if (!file) {
+      throw new BadRequestException(
+        "No se recibio ningun archivo (campo 'file'). Debe ser un .zip",
+      );
+    }
+    if (!file.originalname.toLowerCase().endsWith(".zip")) {
+      throw new BadRequestException("El paquete debe ser un archivo .zip");
+    }
+
+    const asset = await this.bundles.installFromZip(
+      file.path,
+      file.originalname,
+      file.size,
+    );
+
+    // El ZIP temporal ya no se necesita una vez descomprimido.
+    try {
+      rmSync(file.path, { force: true });
+    } catch {
+      /* se limpia en la proxima purga */
+    }
+
+    return {
+      id: asset.id,
+      kind: asset.kind,
+      origin: asset.origin,
+      sizeBytes: asset.sizeBytes,
+      url: this.bundles.bundleEntryUrl(asset.id),
+    };
+  }
+
+  /**
+   * Sirve un archivo estatico del bundle.
+   * Ruta comodin: cualquier archivo bajo la raiz del paquete.
+   * Si el archivo no existe se devuelve index.html (fallback SPA), para
+   * que un juego con router interno no rompa al recargar.
+   */
+  @Public()
+  @Get(":id/bundle/*path")
+  async serveBundle(
+    @Param("id", ParseUUIDPipe) id: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    // Express entrega la parte comodin en `req.params`. Se reconstruye a
+    // mano para no depender del nombre que use el router.
+    const prefix = `/api/media/${id}/bundle/`;
+    const raw = req.path.startsWith(prefix)
+      ? req.path.slice(prefix.length)
+      : "";
+    const relPath = decodeURIComponent(raw || "index.html");
+    await this.bundles.streamBundleFile(id, relPath, res);
+  }
+
   @Get(":id/meta")
   async meta(@Param("id", ParseUUIDPipe) id: string) {
     const asset = await this.media.getById(id);
@@ -113,6 +201,8 @@ export class MediaController {
       sizeBytes: asset.sizeBytes,
       label: asset.label,
       url: this.media.assetPublicUrl(asset),
+      /** Solo para bundles: URL de entrada del paquete. */
+      entryUrl: asset.kind === "bundle" ? this.bundles.bundleEntryUrl(asset.id) : null,
     };
   }
 

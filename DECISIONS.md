@@ -169,6 +169,115 @@ Los enums **no coinciden** entre EDUDIN y el LMS:
 
 ---
 
+## D11 — El origen del contenido es excluyente
+
+En la plataforma, una actividad toma su contenido **o** del catálogo **o** de una URL propia, nunca de ambos.
+
+**Motivo:** dos fuentes para el mismo dato es una fuente de bugs (¿cuál gana si las dos están llenas?). Con exclusividad, `config` tiene una sola forma posible:
+
+```json
+{ "catalogItemId": "uuid" }        // del catálogo
+{ "vimeoUrl": "…" }                // manual
+```
+
+**Consecuencia:** el selector de origen es un control explícito de dos estados, y la validación del formulario impide guardar sin selección.
+
+---
+
+## D12 — `provider: external` no es reproducible directo
+
+**Bug detectado:** un recurso de tipo `video` registrado como externo con una URL de Vimeo devuelve en el manifest:
+
+```json
+"url": "https://vimeo.com/1244479200",
+"posterUrl": "https://vimeo.com/1244479200"
+```
+
+Ambas son **páginas HTML**, no medios. `<video src="https://vimeo.com/…">` falla en silencio, y `<img src="https://vimeo.com/…">` no pinta nada.
+
+**Corrección (lado del consumidor):** el player del LMS detecta Vimeo y YouTube, extrae el id y usa el **iframe del reproductor incrustado**. Para video externo de otro proveedor, cae a `<video>` con el poster real (`coverUrl`), nunca con `posterUrl`.
+
+**Regla aplicada:** `posterUrl` solo se usa si la URL termina en una extensión de imagen. El backend lo rellena con la URL del recurso, que no lo es.
+
+**Pendiente:** `posterUrl` del manifest externo debería ser `null` en lugar de repetir la URL del recurso. Hoy el consumidor lo compensa; el contrato sigue siendo engañoso.
+
+---
+
+## D13 — Bundles: ZIP descomprimido servido como sitio estático
+
+**Decisión:** un juego o cuestionario autocontenido se entrega como un paquete ZIP que este servidor descomprime y sirve como sitio estático.
+
+**Contrato del paquete:**
+- Debe contener `index.html` en la raíz, o en un único directorio envolvente (caso de `vite build` empaquetado como `mi-juego/dist/`). `detectRootPrefix()` lo detecta y lo elimina.
+- El resto de archivos se sirven tal cual, con MIME deducido por extensión.
+
+**Endpoints:**
+
+| Ruta | Auth | Rol |
+|---|---|---|
+| `POST /api/media/bundle` | JWT | Sube el ZIP, valida y descomprime |
+| `GET /api/media/:id/bundle/*path` | pública | Sirve los archivos del paquete |
+| `GET /api/media/:id/meta` | JWT | Devuelve `entryUrl` si es bundle |
+
+**Motivo de empaquetar en ZIP:** un juego de `vite build` son decenas de archivos (HTML, JS con hash, CSS, assets). Subirlos uno a uno rompe la integridad de las rutas relativas y multiplica las peticiones. El ZIP los conserva como árbol y viaja en una sola subida.
+
+---
+
+## D14 — Seguridad al descomprimir
+
+Descomprimir un ZIP de origen no confiable expone a tres ataques distintos. Cada uno con su defensa:
+
+| Ataque | Defensa | Dónde |
+|---|---|---|
+| **Zip-slip**: la entrada `../../etc/passwd` escribe fuera del destino | `assertSafeEntryPath()` rechaza rutas absolutas, `..` y profundidad > 10. Se validan **todas** las entradas antes de escribir la primera. | `installFromZip()` |
+| **Zip bomb**: comprimido pequeño, expandido gigante | Control del tamaño declarado antes de extraer **y** del tamaño real escrito durante la extracción (500 MB). Máximo 5000 entradas. | `installFromZip()` |
+| **Traversal en lectura** | `streamBundleFile()` normaliza la ruta y verifica que el destino resuelto siga dentro del directorio del bundle. | `streamBundleFile()` |
+
+**Regla aplicada:** validar todo antes de tocar el disco. Un paquete que falla a mitad de la extracción deja el directorio limpio porque `installFromZip()` lo borra completo en el `catch`.
+
+**Aislamiento en el consumidor:** el LMS incrusta el bundle en `<iframe sandbox="allow-scripts">` **sin** `allow-same-origin`. El JavaScript del juego corre, pero no puede leer cookies ni el token del alumno. Defensa contra XSS almacenada.
+
+**Por qué el doble límite en la zip bomb:** comprobar solo el tamaño declarado es insuficiente, porque el ZIP miente o declara cero. Comprobar solo el real no protege de llenar el disco antes de detectarlo. Se necesitan ambos.
+
+---
+
+## D15 — Fallback SPA en los bundles
+
+Cualquier ruta inexistente dentro del bundle devuelve `index.html` en lugar de 404.
+
+**Motivo:** un juego con router por historia (`/nivel/3`) rompe al recargar si el servidor responde 404. El fallback deja que el router del cliente tome el control, que es el comportamiento esperado de una SPA.
+
+**Consecuencia:** no se distingue "archivo faltante" de "ruta de la SPA". Si un asset no carga, el navegador recibe HTML con 200 y falla al parsearlo. El error es visible en consola pero no en el status HTTP.
+
+---
+
+## D16 — `unzipper` como dependencia
+
+**Motivo:** permite validar las entradas **antes** de extraerlas (`Open.file()` devuelve el listado con rutas y tamaños sin escribir nada) y extraer archivo por archivo con control del tamaño acumulado. `adm-zip` extrae todo de golpe; `yauzl` lo permite pero con una API de callbacks más laboriosa.
+
+**Bug encontrado:** con `esModuleInterop`, `import { open } from "unzipper"` **compila pero falla en ejecución** (`open is not a function`). Sus exports reales son `Parse`, `ParseOne`, `Extract`, `Open`. Forma correcta:
+
+```ts
+import unzipper from "unzipper";
+const directory = await unzipper.Open.file(zipPath);
+```
+
+**Lección:** la compilación no valida los exports de un módulo CJS con `esModuleInterop` activo. Solo se detecta ejecutando.
+
+---
+
+## D17 — `posterUrl` ya no repite la URL del recurso
+
+Complementa D12. El backend rellenaba `posterUrl` con la URL del recurso, que para un video externo es una página HTML. Ahora:
+
+```ts
+posterUrl: a?.kind === "image" ? this.assetUrl(a) : null
+```
+
+Un recurso externo de tipo `video` devuelve `posterUrl: null` y el consumidor cae a `coverUrl`, que sí es una imagen real.
+
+---
+
 ## Verificación de la sesión
 
 Todas las pruebas ejecutadas contra la API en vivo (`:3002`):
@@ -188,13 +297,38 @@ Todas las pruebas ejecutadas contra la API en vivo (`:3002`):
 | Creator listado → solo sus ítems | correcto |
 | Reporte de contenido | totales por tipo, usuario y almacenamiento |
 
+### Bundles (fase actual)
+
+| Prueba | Resultado |
+|---|---|
+| Compilación con `BundleService` | OK |
+| `POST /api/media/bundle` registrada | OK |
+| `GET /api/media/:id/bundle/*path` registrada | OK |
+| Instalación de un ZIP real | **falló**: `open is not a function` (ver D16) |
+| Corrección aplicada | `unzipper.Open.file()` |
+| Re-verificación | **pendiente** — el terminal de la sesión dejó de responder |
+| Rechazo zip-slip | **pendiente de probar** |
+| Rechazo ZIP sin `index.html` | **pendiente de probar** |
+| Fallback SPA en lectura | **pendiente de probar** |
+
 ---
 
-## Integración pendiente (opción B)
+## Integración (opción B) — estado
 
-1. **LMS** — añadir `config`/`manifestUrl` a `CourseActivity` y el player en `CourseDetail.tsx`.
-2. **Plataforma** — guardar `catalogItemId` dentro de `activities.config` al elegir un ítem del catálogo.
-3. **Enums** — resolver el mapeo de D10.
+| Pieza | Cambio | Estado |
+|---|---|---|
+| LMS `lib/api.ts` | `CourseActivity.config` + `catalogItemIdOf()` + `getActivityManifest()` | hecho |
+| LMS `vite.config.ts` | proxy `/api/content` → `:3002` con `X-Content-Key` | hecho |
+| LMS `ActivityPlayer.tsx` | reproductor por tipo (poster+play, Vimeo/YouTube embed, PDF, bundle) | hecho |
+| LMS `CourseDetail.tsx` | placeholder sustituido por `<ActivityPlayer>` | hecho |
+| LMS backend `courses.service.ts` | `config` añadido al `select` de `getById()` | **pendiente de aplicar** |
+| Plataforma `web/api.ts` | `CatalogItem`, `ACTIVITY_TO_CONTENT_KIND`, `listContentCatalog()` | hecho |
+| Plataforma `NewActivityModal.tsx` | selector excluyente catálogo/manual | hecho |
+| Plataforma `vite.config.ts` | proxy `/api/content` → `:3002` | hecho |
+| Plataforma `transfers.service.ts` | ya enviaba `config` al LMS | sin cambios |
+| Enums (D10) | mapeo resuelto en `ACTIVITY_TO_CONTENT_KIND` | hecho |
+
+**Riesgo identificado:** el LMS sincroniza el catálogo con TTL. Un `catalogItemId` recién guardado no aparece en el curso del alumno hasta la siguiente transferencia o re-sincronización.
 
 ---
 
@@ -209,6 +343,8 @@ docker exec -i lms-pg psql -U postgres -d edudin_content \
   < src/db/migrations/0000_content_server.sql
 docker exec -i lms-pg psql -U postgres -d edudin_content \
   < src/db/migrations/0001_admin_roles.sql
+docker exec -i lms-pg psql -U postgres -d edudin_content \
+  < src/db/migrations/0002_bundle_kind.sql
 
 npm run seed          # crea admin y creator
 

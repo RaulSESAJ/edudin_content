@@ -22,8 +22,15 @@ const KINDS = [
   "teacher_task",
 ] as const;
 
-const RESOURCE_KINDS = ["video", "image", "audio", "pdf", "html", "link"] as const;
-
+const RESOURCE_KINDS = [
+  "video",
+  "image",
+  "audio",
+  "pdf",
+  "html",
+  "link",
+  "bundle",
+] as const;
 export class CreateCatalogItemDto {
   @IsString()
   @MinLength(2)
@@ -107,3 +114,4 @@ export class RegisterResourceDto {
   @MaxLength(512)
   label?: string;
 }
+

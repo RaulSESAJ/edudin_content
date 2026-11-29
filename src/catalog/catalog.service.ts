@@ -47,6 +47,8 @@ export interface ActivityManifest {
     sizeBytes: number | null;
     durationSeconds: number | null;
     posterUrl: string | null;
+    /** Solo para bundles: URL del index.html del paquete. */
+    entryUrl: string | null;
   }>;
   trace: {
     catalogItemId: string;
@@ -187,16 +189,25 @@ export class CatalogService {
       },
       resources: links.map((l) => {
         const a = assets.get(l.assetId);
+        const isBundle = a?.kind === "bundle";
+        const url = this.assetUrl(a) ?? "";
         return {
           kind: a?.kind ?? "link",
           role: l.role,
-          url: this.assetUrl(a) ?? "",
+          // Un bundle se sirve como sitio estatico: la URL apunta al entry.
+          url: isBundle ? `${url}/bundle/index.html` : url,
           provider: (a?.origin ?? "external") as "uploaded" | "external",
           originalUrl: a?.origin === "external" ? a?.originalUrl ?? null : null,
           mime: a?.mime ?? null,
           sizeBytes: a?.sizeBytes ?? null,
           durationSeconds: a?.durationSeconds ?? null,
-          posterUrl: this.assetUrl(a),
+          /*
+           * Un recurso externo no tiene imagen de portada: el backend
+           * rellenaba esto con la URL del recurso, que para un video de
+           * Vimeo es una pagina HTML. Solo se usa si es imagen real.
+           */
+          posterUrl: a?.kind === "image" ? this.assetUrl(a) : null,
+          entryUrl: isBundle ? `${url}/bundle/index.html` : null,
         };
       }),
       trace: { catalogItemId: item.id, source: "content-server" },

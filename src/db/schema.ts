@@ -37,6 +37,8 @@ export const resourceKind = pgEnum("resource_kind", [
   "pdf",
   "html",
   "link",
+  /** Paquete ZIP descomprimido (juego/cuestionario autocontenido). */
+  "bundle",
 ]);
 
 /**

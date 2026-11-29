@@ -5,7 +5,7 @@ import {
   NotFoundException,
 } from "@nestjs/common";
 import { randomUUID } from "node:crypto";
-import { createReadStream, existsSync, statSync, unlinkSync } from "node:fs";
+import { createReadStream, existsSync, statSync, unlinkSync, rmSync } from "node:fs";
 import { extname, join, normalize, sep } from "node:path";
 import { and, eq } from "drizzle-orm";
 import type { Response } from "express";
@@ -174,12 +174,24 @@ export class MediaService {
   async deleteById(id: string): Promise<void> {
     const asset = await this.getById(id);
     if (asset.origin === "uploaded" && asset.storagePath) {
-      const abs = this.resolveStoragePath(asset.storagePath);
-      if (existsSync(abs)) {
+      if (asset.kind === "bundle") {
+        // Un bundle es un directorio completo, no un archivo.
         try {
-          unlinkSync(abs);
+          rmSync(this.resolveStoragePath(asset.storagePath), {
+            recursive: true,
+            force: true,
+          });
         } catch {
-          /* archivo ya ausente */
+          /* directorio ya ausente */
+        }
+      } else {
+        const abs = this.resolveStoragePath(asset.storagePath);
+        if (existsSync(abs)) {
+          try {
+            unlinkSync(abs);
+          } catch {
+            /* archivo ya ausente */
+          }
         }
       }
     }
