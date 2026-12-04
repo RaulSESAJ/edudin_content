@@ -7,3 +7,16 @@ dist/
 storage/*
 !storage/.gitkeep
 *-out.txt
+
+# Directorios de trabajo temporales
+.work/
+.scratch/
+
+# Directorios de trabajo temporales
+.work/
+.scratch/
+
+# Temporales de trabajo
+.work/
+.scratch/
+rebuild.sh
