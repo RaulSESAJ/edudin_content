@@ -14,6 +14,13 @@ import { Reflector } from "@nestjs/core";
  * Sirve ademas la frontpage compilada (dist/web) y los binarios publicos
  * de /api/media/:id (que consumen el LMS y la plataforma).
  */
+const licenseSecret = process.env.LICENSE_JWT_SECRET;
+if (!licenseSecret || licenseSecret.length < 32) {
+  throw new Error(
+    "LICENSE_JWT_SECRET no configurado (min 32 chars). Debe coincidir con edudin-platform.",
+  );
+}
+
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
 
