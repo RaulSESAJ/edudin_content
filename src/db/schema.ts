@@ -238,3 +238,102 @@ export type ResourceOrigin = (typeof resourceOrigin.enumValues)[number];
 export type ResourceKind = (typeof resourceKind.enumValues)[number];
 export type CatalogItemStatus = (typeof catalogItemStatus.enumValues)[number];
 export type ActivityKind = (typeof activityKind.enumValues)[number];
+/* ------------------------------------------------------------------ *
+ * Estructura transferida (D29): cursos -> actividades
+ *
+ * El LMS consume contenido agrupado por curso: una pantalla de cursos, y
+ * dentro de cada curso la cuadricula de portadas de actividades.
+ *
+ * Estas tablas NO sustituyen a `catalog_items`: un curso transferido apunta
+ * a items del catalogo. Es una capa de agrupacion y orden que la plataforma
+ * envia junto con la licencia.
+ *
+ * Inmutabilidad: el contenido EDUDIN no se edita desde el LMS. La tabla es
+ * de solo lectura para el consumidor; solo cambia cuando llega una nueva
+ * transferencia (version incrementa).
+ * ------------------------------------------------------------------ */
+
+/**
+ * Un curso transferido. Se identifica por `sourceCourseId`, el id del curso
+ * en edudin-platform, para que las re-transferencias actualicen en lugar de
+ * duplicar.
+ */
+export const transferredCourses = pgTable(
+  "transferred_courses",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    /** Id del curso en edudin-platform. */
+    sourceCourseId: uuid("source_course_id").notNull(),
+    title: varchar("title", { length: 256 }).notNull(),
+    description: text("description"),
+    /** "primaria" | "secundaria" | "preparatoria" */
+    level: varchar("level", { length: 32 }).notNull(),
+    grade: integer("grade").notNull(),
+    /** Nombre de la materia instanciada ("Matematicas primaria 1"). */
+    subjectName: varchar("subject_name", { length: 128 }).notNull(),
+    subjectColor: varchar("subject_color", { length: 16 }),
+
+    coverAssetId: uuid("cover_asset_id").references(() => mediaAssets.id, {
+      onDelete: "set null",
+    }),
+    sortOrder: integer("sort_order").notNull().default(0),
+
+    /** Version de la transferencia; incrementa al re-enviar. */
+    version: integer("version").notNull().default(1),
+    transferredAt: timestamp("transferred_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("transferred_courses_source_uniq").on(t.sourceCourseId),
+    index("transferred_courses_level_grade_idx").on(t.level, t.grade),
+    index("transferred_courses_subject_idx").on(t.subjectName),
+  ],
+);
+
+/**
+ * Una actividad dentro de un curso transferido.
+ *
+ * `catalogItemId` es el contenido real (portada + recursos). Puede ser nulo
+ * en tipos que no tienen contenido propio (family, group, teacher_task).
+ */
+export const transferredActivities = pgTable(
+  "transferred_activities",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    courseId: uuid("course_id")
+      .notNull()
+      .references(() => transferredCourses.id, { onDelete: "cascade" }),
+    /** Id de la actividad en edudin-platform. */
+    sourceActivityId: uuid("source_activity_id").notNull(),
+
+    type: activityKind("type").notNull(),
+    title: varchar("title", { length: 256 }).notNull(),
+    description: text("description"),
+    durationMinutes: integer("duration_minutes"),
+    position: integer("position").notNull().default(0),
+
+    /**
+     * Contenido de la actividad. Nulo para tipos sin contenido propio.
+     * Al resolverlo se obtienen portada y recursos.
+     */
+    catalogItemId: uuid("catalog_item_id").references(() => catalogItems.id, {
+      onDelete: "set null",
+    }),
+
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    index("transferred_activities_course_idx").on(t.courseId),
+    uniqueIndex("transferred_activities_source_uniq").on(
+      t.courseId,
+      t.sourceActivityId,
+    ),
+    uniqueIndex("transferred_activities_course_position_uniq").on(
+      t.courseId,
+      t.position,
+    ),
+  ],
+);

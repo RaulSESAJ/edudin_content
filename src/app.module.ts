@@ -5,6 +5,8 @@ import { AuthModule } from "./auth/auth.module";
 import { MediaModule } from "./media/media.module";
 import { CatalogModule } from "./catalog/catalog.module";
 import { UsersModule } from "./users/users.module";
+import { CatalogReadModule } from "./catalog-read/catalog-read.module";
+import { LicensingModule } from "./licensing/licensing.module";
 
 /**
  * Servidor de contenidos EDUDIN.
@@ -27,6 +29,8 @@ import { UsersModule } from "./users/users.module";
     MediaModule,
     CatalogModule,
     UsersModule,
+    LicensingModule,
+    CatalogReadModule,
   ],
 })
 export class AppModule {}
