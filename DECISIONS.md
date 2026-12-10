@@ -278,9 +278,142 @@ Un recurso externo de tipo `video` devuelve `posterUrl: null` y el consumidor ca
 
 ---
 
+## D18 — Transferencia manual por curso, aprobación por actividad
+
+**Decisión:** el administrador de la plataforma transfiere un curso concreto al servidor de contenidos mediante `POST /api/courses/:id/transfer` (super_admin). La aprobación es **por actividad**, no por curso: `POST /api/activities/:id/approve` y `/reject`.
+
+**Motivo:** un curso con una actividad defectuosa no debe bloquear las demás. El instructor corrige la rechazada y el admin la revisa de nuevo mientras el resto sigue su camino. El estado del curso se **calcula** a partir de las actividades; nunca se fija a mano.
+
+**Reglas de transición:**
+
+```
+activity: draft → in_review → approved | rejected
+          rejected → in_review (tras corrección)
+course:   todas approved            → approved
+          alguna in_review          → in_review
+          alguna draft/rejected     → draft
+```
+
+Transferir exige `course.status = 'approved'`. Verificado: `400` → `{"message":"Solo se pueden transferir cursos aprobados (estado actual: in_review)"}`.
+
+**Validación del payload:** el DTO de este servidor usa `forbidNonWhitelisted: true`. Cualquier campo nuevo (como `externalConfig`) **debe declararse en el DTO**, no solo en el servicio; si no, la petición se rechaza con `400 "property X should not exist"` antes de tocar la lógica.
+
+---
+
+## D19 — Contenido de actividad: catálogo alojado o config externa
+
+**Problema:** la plataforma no conocía el catálogo de este servidor. Sus actividades usaban `config` libre (`vimeoUrl`, `pdfUrl`, `wsUrl`, `quizId`), mientras que aquí el contenido vive en `catalog_items` con `media_assets` y bundles propios.
+
+**Decisión:** se soportan **ambos orígenes en paralelo**, con resolución en cascada al leer:
+
+```
+1. catalog_item_id presente     → bundle/asset propio (URL relativa /api/media/…)
+2. external_config presente     → URL absoluta externa (el visor la incrusta)
+3. ninguno                      → 404 "no tiene contenido ejecutable"
+```
+
+**Nueva columna:** `transferred_activities.external_config jsonb`. La plataforma envía el `config` tal cual; este servidor **no lo interpreta**, solo lo almacena. La resolución a URL ejecutable ocurre en `catalog-read.service.ts` mediante `pickExternalUrl(type, config)`:
+
+| Tipo | Campo buscado |
+|---|---|
+| `video` | `vimeoUrl` → convertida a `player.vimeo.com/video/<id>` |
+| `game`, `game_standalone` | `gameUrl` → `wsUrl` |
+| `quiz` | `quizUrl` → `wsUrl` |
+| `reading` | `pdfUrl` → `url` |
+
+**Motivo de la normalización:** `https://vimeo.com/123` es una página HTML que rechaza la incrustación; `https://player.vimeo.com/video/123` sí se deja. Lo mismo con YouTube.
+
+**Consecuencia:** un curso puede mezclar actividades con catálogo y con config externa en el mismo envío. La transferencia no distingue; el visor decide en el último momento.
+
+---
+
+## D20 — `externalConfig` desaparecía en silencio
+
+**Bug detectado:** tras transferir, `transferred_activities.external_config` quedaba `NULL` aunque la plataforma lo envía y el servicio lo escribe.
+
+**Causa:** `ValidationPipe` global con `forbidNonWhitelisted: true`. `externalConfig` no estaba declarado en `TransferActivityDto`, así que se eliminaba **antes** de llegar al servicio. El endpoint respondía `200`, el upsert se ejecutaba, la columna quedaba vacía.
+
+**Corrección:** `@IsOptional() @IsObject() externalConfig` en el DTO.
+
+**Lección (segunda vez):** un campo nuevo necesita tres cosas, no una. `schema.ts` **y** `transfer.service.ts` **y** el DTO. Con `forbidNonWhitelisted`, olvidar el DTO es un fallo visible (`400`); con solo `whitelist`, es invisible (`NULL` silencioso). Mismo patrón que el `durationMinutes` de la sesión anterior.
+
+**Verificación obligatoria tras añadir un campo:** `grep -c "<campo>" dist/<archivo>.js` — si el build no lo recompiló, el `dist` viejo responde.
+
+---
+
+## D21 — El visor pide el contenido solo al abrirse
+
+**Decisión:** tres endpoints con granularidad distinta:
+
+| Endpoint | Devuelve | Cuándo |
+|---|---|---|
+| `GET /api/content/courses` | lista con `activityCount` | al entrar a la sección |
+| `GET /api/content/courses/:id/activities` | portadas + `durationMinutes` + `hasContent` | al abrir el curso |
+| `GET /api/content/activities/:id/content` | `entryUrl` + `resources` | al pulsar una portada |
+
+**Motivo:** un curso con 20 actividades que incluya juegos empaquetados puede pesar gigabytes. La pantalla de selección no debe descargarlos; solo baja las imágenes de portada.
+
+**`hasContent`:** booleano derivado, `catalogItemId` presente **o** `pickExternalUrl()` resuelve algo. Permite distinguir visualmente las actividades sin contenido ejecutable (`family`, `group`) sin una petición por cada una.
+
+---
+
+## D22 — El LMS proxea el contenido, nunca lo pide directamente
+
+**Decisión:** el navegador del alumno solo habla con el backend del LMS (`:3000`). Este reenvía al servidor de contenidos con el token de servicio.
+
+```
+navegador ──/api/edudin-content/*──▶ LMS :3000 ──X-Content-Key──▶ contenidos :3002
+```
+
+**Motivo:** el token de licencia no debe llegar al cliente. Un alumno con las herramientas del navegador podría extraerlo y consumir el catálogo completo de todas las escuelas.
+
+**Sobre `entryUrl`:** contenidos devuelve rutas relativas (`/api/media/<assetId>/bundle/index.html`). Sin reescritura, el `<iframe>` las pediría al LMS, que no las sirve. El `ContentController` del LMS las reescribe a `/api/edudin-content/media/...` y hace de proxy binario (`rawGet`), reenviando `content-type` para que HTML, JS, CSS y fuentes funcionen dentro del iframe.
+
+**Pendiente:** el `<iframe src>` **no envía** la cabecera `Authorization`. Las URLs de contenido que requieran JWT devolverán `401`. Solución acordada (no implementada): token firmado en query string generado al pedir `/content`.
+
+---
+
+## D23 — Aislamiento de `PORT` entre los tres proyectos
+
+**Problema:** el LMS arrancó en `3002` en lugar de `3000`. `set -a; . ./.env` desde `edudin_content` exporta `PORT=3002` a la shell; `npm run start:dev` hereda ese entorno y `dotenv` **no sobrescribe** variables ya presentes.
+
+**Solución:** `unset PORT` antes de arrancar, o `env -u PORT -u DATABASE_URL npm run start:dev`. Terminal distinta por proyecto como norma.
+
+---
+
+## Deuda técnica abierta
+
+| # | Tema | Detalle |
+|---|---|---|
+| 1 | `content_deliveries.school_id` | Registra una fila por escuela activa. Conceptualmente el contenido es único; debería ser **una fila por curso+versión**. Las escuelas creadas después de una transferencia no tienen rastro. |
+| 2 | `404` vs `503` en `ContentClientService` | Un `404` del servidor de contenidos (actividad sin contenido) se propaga como `503 Service Unavailable`. Debería llegar como `404`. |
+| 3 | Iframe bloqueado | Algunos dominios envían `X-Frame-Options: DENY`. El visor debe mostrar un aviso en lugar de un iframe en blanco. |
+| 4 | Curso "Fracciones" inconsistente | Quedó `transferred` con actividades `draft`/`in_review`: se transfirió sin aprobar. |
+| 5 | Reset de contraseña en el LMS | El admin genera temporal sin SMTP, la ve en pantalla, pero el login la rechaza. Sospechas: el hash no se persiste, o `pin_hash` prevalece. |
+| 6 | Licencia de escuela | `maestro1@escuela3.com` no accede al contenido EDUDIN: verificar `licenses.plan/status/expires_at` para `escuela3`. |
+| 7 | Aprobación en lote | "Aprobar todas" del panel admin llama N veces al endpoint individual. Correcto (sin atajo privilegiado), pero N peticiones. |
+
+---
+
 ## Verificación de la sesión
 
-Todas las pruebas ejecutadas contra la API en vivo (`:3002`):
+### Transferencia y contenido externo (D18–D23)
+
+| Prueba | Resultado |
+|---|---|
+| Aprobar/rechazar actividad desde el panel admin | OK |
+| Curso pasa a `approved` al aprobar todas sus actividades | OK |
+| Transferir curso no aprobado | `400`, mensaje de estado actual |
+| `POST /api/courses/:id/transfer` con curso `approved` | `201`, `version: 2` |
+| `transferred_activities.external_config` tras transferir | **falló**: `NULL` (ver D20) |
+| Corrección del DTO aplicada | `200`, `{"pdfUrl":"https://docs.edudin.com"}` guardado |
+| `GET /edudin-content/courses/:id/activities` (LMS) | `hasContent: true` tras el arreglo |
+| `GET /edudin-content/activities/:id/content` (LMS) | `entryUrl` absoluta desde config externa |
+| Frontend LMS `/edudin` y `/edudin/courses/:id` | compila, rutas registradas |
+| Sidebar: entrada "Contenido EDUDIN" | OK tras reescribir el archivo (`useMemo` duplicado) |
+| Login en `:3000` con usuario de `escuela3` | **pendiente** (ver deuda 5 y 6) |
+
+### Fase inicial (catálogo propio)
 
 | Prueba | Resultado |
 |---|---|

@@ -7,6 +7,7 @@ import { CatalogModule } from "./catalog/catalog.module";
 import { UsersModule } from "./users/users.module";
 import { CatalogReadModule } from "./catalog-read/catalog-read.module";
 import { LicensingModule } from "./licensing/licensing.module";
+import { TransferModule } from "./transfer/transfer.module";
 
 /**
  * Servidor de contenidos EDUDIN.
@@ -31,6 +32,7 @@ import { LicensingModule } from "./licensing/licensing.module";
     UsersModule,
     LicensingModule,
     CatalogReadModule,
+    TransferModule,
   ],
 })
 export class AppModule {}

@@ -18,11 +18,20 @@ import {
  *   1. listActivities()  → solo portadas + metadatos. Lo que pinta la
  *      cuadricula. Ligero: no toca recursos ni bundles.
  *
- *   2. getActivityContent() → el contenido real, bajo demanda, cuando el
- *      alumno pulsa una portada.
+ *   2. getActivityContent() → el contenido real, bajo demanda. Existe en dos
+ *      sabores que conviven:
+ *
+ *      a) Catalogá alojado (catalog_item_id): bundle propio, se sirve con
+ *         token desde este servidor.
+ *
+ *      b) Config externa (external_config): vimeo, PDF, juego en un sitio
+ *         de terceros. Se devuelve la URL absoluta y el visor la incrusta.
  *
  * Esta separacion es lo que permite que un curso con 20 actividades cargue
  * en un segundo: la pantalla de seleccion no descarga 2 GB de juegos.
+ *
+ * Los conteos se hacen con consultas agrupadas y un Map, no con subqueries
+ * correlacionadas en SQL crudo (Drizzle devolvia 0 en ese caso).
  */
 
 export interface CourseSummary {
@@ -48,7 +57,7 @@ export interface ActivityCard {
   coverUrl: string | null;
   durationMinutes: number | null;
   position: number;
-  /** false cuando el tipo no tiene contenido propio (family, group...). */
+  /** true si hay algo que ejecutar (catalogo o config externa). */
   hasContent: boolean;
 }
 
@@ -56,7 +65,7 @@ export interface ActivityContent {
   id: string;
   type: string;
   title: string;
-  /** URL que el LMS carga en el iframe. */
+  /** URL que el LMS carga en el iframe. Absoluta (externo) o relativa. */
   entryUrl: string;
   /** Recursos adicionales (guia, poster...). */
   resources: Array<{ role: string; kind: string; url: string }>;
@@ -74,10 +83,7 @@ export class CatalogReadService {
         cover: mediaAssets,
       })
       .from(transferredCourses)
-      .leftJoin(
-        mediaAssets,
-        eq(transferredCourses.coverAssetId, mediaAssets.id),
-      )
+      .leftJoin(mediaAssets, eq(transferredCourses.coverAssetId, mediaAssets.id))
       .orderBy(
         asc(transferredCourses.level),
         asc(transferredCourses.grade),
@@ -87,6 +93,7 @@ export class CatalogReadService {
     const counts = await this.db
       .select({
         courseId: transferredActivities.courseId,
+        id: transferredActivities.id,
       })
       .from(transferredActivities);
 
@@ -148,20 +155,26 @@ export class CatalogReadService {
       coverUrl: cover ? this.assetUrl(cover.id) : null,
       durationMinutes: activity.durationMinutes,
       position: activity.position,
-      hasContent: Boolean(activity.catalogItemId),
+      // Hay contenido si tiene catalogo asociado o config externa util.
+      hasContent:
+        Boolean(activity.catalogItemId) ||
+        Boolean(pickExternalUrl(activity.type, activity.externalConfig)),
     }));
   }
 
   /**
    * Contenido ejecutable de una actividad. Se pide al pulsar la portada.
    *
-   * `entryUrl` es RELATIVA (/api/media/...): el LMS la resuelve contra su
-   * propio proxy, de modo que el navegador del alumno nunca conoce la IP
-   * interna del servidor de contenidos.
+   * Orden de resolucion:
+   *   1. Catalogá alojado  → URL relativa /api/media/... (proxea el LMS)
+   *   2. Config externa    → URL absoluta (el visor la incrusta directo)
+   *   3. Nada              → 404
+   *
+   * `entryUrl` relativa: el LMS la resuelve contra su propio proxy, de modo
+   * que el navegador del alumno nunca conoce la IP interna del servidor de
+   * contenidos.
    */
-  async getActivityContent(
-    activityId: string,
-  ): Promise<ActivityContent> {
+  async getActivityContent(activityId: string): Promise<ActivityContent> {
     const row = await this.db
       .select({
         activity: transferredActivities,
@@ -182,41 +195,52 @@ export class CatalogReadService {
 
     const { activity, item } = row;
 
-    if (!item) {
-      throw new NotFoundException(
-        "Esta actividad no tiene contenido propio (tipo sin archivo)",
-      );
+    // 1) Catalogá alojado
+    if (item) {
+      const resources = await this.db
+        .select({
+          role: catalogItemResources.role,
+          sortOrder: catalogItemResources.sortOrder,
+          asset: mediaAssets,
+        })
+        .from(catalogItemResources)
+        .innerJoin(mediaAssets, eq(catalogItemResources.assetId, mediaAssets.id))
+        .where(eq(catalogItemResources.catalogItemId, item.id))
+        .orderBy(asc(catalogItemResources.sortOrder));
+
+      const main = resources.find((r) => r.role === "main") ?? resources[0] ?? null;
+
+      if (main) {
+        return {
+          id: activity.id,
+          type: activity.type,
+          title: activity.title,
+          entryUrl: this.entryUrlFor(main.asset.id, main.asset.kind),
+          resources: resources.map((r) => ({
+            role: r.role,
+            kind: r.asset.kind,
+            url: this.assetUrl(r.asset.id),
+          })),
+        };
+      }
     }
 
-    const resources = await this.db
-      .select({
-        role: catalogItemResources.role,
-        sortOrder: catalogItemResources.sortOrder,
-        asset: mediaAssets,
-      })
-      .from(catalogItemResources)
-      .innerJoin(mediaAssets, eq(catalogItemResources.assetId, mediaAssets.id))
-      .where(eq(catalogItemResources.catalogItemId, item.id))
-      .orderBy(asc(catalogItemResources.sortOrder));
-
-    const main =
-      resources.find((r) => r.role === "main") ?? resources[0] ?? null;
-
-    if (!main) {
-      throw new NotFoundException("La actividad no tiene recursos asociados");
+    // 2) Config externa: vimeo, PDF, juego en un sitio tercero
+    const external = pickExternalUrl(activity.type, activity.externalConfig);
+    if (external) {
+      return {
+        id: activity.id,
+        type: activity.type,
+        title: activity.title,
+        entryUrl: external,
+        resources: [],
+      };
     }
 
-    return {
-      id: activity.id,
-      type: activity.type,
-      title: activity.title,
-      entryUrl: this.entryUrlFor(main.asset.id, main.asset.kind),
-      resources: resources.map((r) => ({
-        role: r.role,
-        kind: r.asset.kind,
-        url: this.assetUrl(r.asset.id),
-      })),
-    };
+    // 3) Sin contenido
+    throw new NotFoundException(
+      "Esta actividad no tiene contenido ejecutable",
+    );
   }
 
   /** URL de entrada segun el tipo de recurso. */
@@ -231,4 +255,61 @@ export class CatalogReadService {
   private assetUrl(assetId: string): string {
     return `/api/media/${assetId}`;
   }
+}
+
+/* ------------------------------------------------------------------ *
+ * Resolucion de contenido externo a partir de `config`
+ * ------------------------------------------------------------------ */
+
+/**
+ * Extrae la URL ejecutable de una config libre. La plataforma guarda
+ * distinto campo segun el tipo de actividad:
+ *
+ *   video    → vimeoUrl (se convierte al player incrustable)
+ *   game     → gameUrl | wsUrl
+ *   quiz     → quizUrl | wsUrl
+ *   reading  → pdfUrl | url
+ *   otro     → url | wsUrl | gameUrl
+ */
+export function pickExternalUrl(
+  type: string,
+  config: unknown,
+): string | null {
+  if (!config || typeof config !== "object") return null;
+  const cfg = config as Record<string, unknown>;
+  const str = (k: string) =>
+    typeof cfg[k] === "string" && (cfg[k] as string).trim()
+      ? (cfg[k] as string).trim()
+      : null;
+
+  switch (type) {
+    case "video":
+      return toEmbeddable(str("vimeoUrl") ?? str("videoUrl") ?? str("url"));
+    case "game":
+    case "game_standalone":
+      return str("gameUrl") ?? str("wsUrl") ?? str("url");
+    case "game_after_video":
+      return str("gameUrl") ?? toEmbeddable(str("vimeoUrl"));
+    case "quiz":
+      return str("quizUrl") ?? str("wsUrl") ?? str("url");
+    case "reading":
+      return str("pdfUrl") ?? str("url");
+    default:
+      return str("url") ?? str("wsUrl") ?? str("gameUrl");
+  }
+}
+
+/**
+ * Convierte una URL de Vimeo a su player incrustable.
+ * `https://vimeo.com/123456` -> `https://player.vimeo.com/video/123456`
+ * La forma normal bloquea el iframe; la del player no.
+ */
+function toEmbeddable(url: string | null): string | null {
+  if (!url) return null;
+  const m = url.match(/vimeo\.com\/(\d+)/);
+  if (m) return `https://player.vimeo.com/video/${m[1]}`;
+  // YouTube: normalizar a /embed/
+  const yt = url.match(/(?:youtube\.com\/watch\?v=|youtu\.be\/)([\w-]{11})/);
+  if (yt) return `https://www.youtube.com/embed/${yt[1]}`;
+  return url;
 }

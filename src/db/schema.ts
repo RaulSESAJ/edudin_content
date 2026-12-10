@@ -194,6 +194,10 @@ export const catalogItems = pgTable(
  * Recursos asociados a un ítem de catálogo, ordenados.
  * Un ítem puede tener varios (p. ej. video + PDF guía + juego HTML).
  */
+/**
+ * Contenido de la actividad. Nulo para tipos sin contenido propio.
+ * Al resolverlo se obtienen portada y recursos.
+ */
 export const catalogItemResources = pgTable(
   "catalog_item_resources",
   {
@@ -320,6 +324,12 @@ export const transferredActivities = pgTable(
     catalogItemId: uuid("catalog_item_id").references(() => catalogItems.id, {
       onDelete: "set null",
     }),
+      /**
+       * Config libre que envia la plataforma (vimeoUrl, pdfUrl, wsUrl...).
+       * Este servidor no la interpreta: solo la guarda para que el LMS
+       * resuelva la URL ejecutable segun el tipo de actividad.
+       */
+      externalConfig: jsonb("external_config"),
 
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
