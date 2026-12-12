@@ -381,6 +381,465 @@ navegador ──/api/edudin-content/*──▶ LMS :3000 ──X-Content-Key─�
 
 ---
 
+## D24–D36 — Integración LMS ↔ contenidos (movidas)
+
+Estas decisiones no pertenecen a este repositorio: describen el LMS y su vínculo con la
+licencia, no el servidor de contenidos. Se trasladaron íntegras a:
+
+```
+/home/rauljacinto/lms-dinamico/vite-project/DECISIONS.md   (D24–D37)
+```
+
+Resumen de lo que quedó allí, para quien busque el hilo desde este repo:
+
+| # | Tema |
+|---|---|
+| D24 | Vincular el LMS a la escuela por ID, no por nombre |
+| D25 | `licenseKey` incorrecta: formato hex vs base64 |
+| D26 | `LICENSE_JWT_SECRET` idéntico en los tres proyectos |
+| D27 | Diagnóstico con `openssl` + `psql` |
+| D28 | Ciclo de licencia antes de tocar el esquema |
+| D29 | `platform_school_id` era duplicado de `core_school_id`; revertido con `0021` |
+| D30 | Identidad de escuela desde el JWT, caché de token por escuela |
+| D31 | Tres autorizaciones en cascada; `basic` no puede sincronizar |
+| D32 | El contenido real es enlace externo, no bundle |
+| D33 | Vite elimina `/api` (`rewrite`); rutas reales del backend |
+| D34 | Argon2 y contraseñas con espacio inicial |
+| D35 | Los `$` de un hash argon2 rompen shell y `psql -v` |
+| D36 | `ContentClientService`: instancia única |
+
+**Punto de contacto con este repo:** el servidor de contenidos expone
+`GET /api/content/activities/:id/content` con `entryUrl` que, según D32, es hoy una URL
+absoluta externa (`https://docs.edudin.com`), nunca un bundle `/api/media/…`. El fallback a
+bundles de D13–D15 sigue implementado y disponible, pero el catálogo actual no lo usa.
+
+---
+
+## D37 — Tres repositorios separados; el contrato compartido está pendiente
+
+**Alternativa considerada:** convertir este repositorio en rama de `edudin-platform`.
+
+**Descartada.** Una rama comparte historial y directorio de migraciones; no separa
+despliegues. Los tres proyectos tienen remotos e historiales independientes:
+
+```
+lms-edudin          RaulSESAJ/lms-edudin
+edudin_content      RaulSESAJ/edudin_content        (este)
+edudin-platform     RaulSESAJ/edudin-platform
+```
+
+Unirlos en ramas obligaría a reescribir dos historiales, metería `DELETE` de contenidos en el
+diff de la plataforma y haría que el runner de migraciones de cada proyecto viera las del
+otro. No reduce acoplamiento: siguen siendo tres procesos, tres bases y tres puertos.
+
+**Motivo original de la separación (D1), vigente:** el almacenamiento de contenido escala en
+disco y no debe arrastrar migraciones de la plataforma.
+
+**Lo que sí falta —duplicación real de código:**
+
+| Definición | Plataforma | Contenidos | LMS |
+|---|---|---|---|
+| Cliente de token de licencia | firma | verifica | pide |
+| Tipos `LicenseToken` / plan | parcial | sí | sí |
+| Mapeo `activity_kind` (D10) | sí | sí | sí |
+| Contrato `entryUrl` / `resources` | — | expone | consume |
+
+**Decisión propuesta, no implementada:** paquete `edudin-contracts` (npm privado o workspace)
+con `license-token.ts`, `activity-kind.ts` y `content-manifest.ts`. Ningún proyecto importa
+código de otro; los tres importan el contrato. Un cambio de contrato rompe la compilación de
+los tres, que es el comportamiento deseado.
+
+**Cuándo reconsiderar la unificación:** si contenidos deja de ser un servicio independiente,
+si plataforma y contenidos pasan a compartir tablas, o si el almacenamiento crece hasta
+necesitar infraestructura propia.
+
+---
+
+## Deuda técnica abierta
+
+**Problema:** el LMS estaba asociado a una escuela local ("Escuela 3 EDUDIN") sin nexo
+explícito con `schools` de la plataforma. La licencia se validaba contra `EDUDIN_SCHOOL_ID`
+del `.env`, un valor huérfano: nada garantizaba que apuntara a una escuela real ni que la
+`licenseKey` correspondiera a esa escuela.
+
+> **REVISADO — ver D29.** Las columnas `platform_school_id`/`platform_slug` fueron un
+> **duplicado**: `schools.core_school_id` ya existía (`notNull` + `unique`) con el mismo
+> propósito. La migración `0021` las elimina. El mapeo descrito aquí sigue siendo válido;
+> la columna `core_school_id` es la única fuente de verdad.
+
+**Decisión original:** la tabla `schools` del LMS gana dos columnas:
+
+```sql
+ALTER TABLE schools ADD COLUMN IF NOT EXISTS platform_school_id uuid;
+ALTER TABLE schools ADD COLUMN IF NOT EXISTS platform_slug varchar(128);
+CREATE UNIQUE INDEX schools_platform_school_id_uniq
+  ON schools (platform_school_id) WHERE platform_school_id IS NOT NULL;
+```
+
+Mapeo acordado:
+
+| Escuela LMS | `platform_school_id` | Motivo |
+|---|---|---|
+| Escuela 3 EDUDIN | `b20ddddd-…` (Colegio San Juan) | Tiene licencia y alumnos reales |
+| EDUDIN | `NULL` | Dummy de instructor |
+| Escuela Test 2 | `NULL` | Sin licencia → debe dar `403` |
+
+**Motivo de `NULL` y no borrado:** el link es reversible y conserva usuarios, cursos y
+actividad. Borrar y recrear habría destruido el ciclo ya validado (curso Álgebra, usuario
+`maestro1`, sesiones).
+
+**Consecuencia:** `ContentClientService` deja de depender de `EDUDIN_SCHOOL_ID` como fuente
+de verdad y lo resuelve en BD (`schools.platform_school_id`). El `.env` es un artefacto de
+despliegue; la identidad de una escuela es dato, no configuración.
+
+**Estado:** migración `0020` **aplicada**. DDL ejecutado a mano con `psql` (`IF NOT EXISTS`),
+no por el runner: el archivo se creó en el workspace equivocado
+(`edudin_content/apps/api/…`) y llegó al directorio del LMS **después** de la ejecución del
+runner. El runner no falló —honestamente reportó `17 archivo/s` sobre `0003…0019`— pero el
+efecto es deriva: `0020` no figura en `_applied_sql_migrations`.
+
+**Corrección:** re-ejecutar `node scripts/apply-sql-migrations.mjs`; es idempotente y
+registrará `0020` sin volver a romper nada.
+
+**Lección:** el runner no limita migraciones (`filter: migrationIndex(f) > 2`, sin techo).
+Un «N archivo/s» menor de lo esperado significa **el archivo aún no estaba en disco**, no un
+límite interno. Verificar `ls src/db/migrations/*.sql | wc -l` antes de diagnosticar el script.
+
+**Esquema aplicado:**
+
+```
+platform_school_id | uuid
+platform_slug      | character varying(128)
+"schools_platform_school_id_uniq" UNIQUE, btree (platform_school_id)
+                                   WHERE platform_school_id IS NOT NULL
+```
+
+**Slugs reales del LMS** (necesarios para el link):
+
+| id | slug | name |
+|---|---|---|
+| `bec07ef4-…` | `edudin` | EDUDIN |
+| `b98174e1-…` | `escuela-benito-juarez` | Escuela 3 EDUDIN |
+| `6b40eab3-…` | `escuela-test-2` | Escuela Test 2 |
+
+**Pendiente:** el `UPDATE` del link (el primer intento llevaba un placeholder literal y
+devolvió `UPDATE 0`).
+
+---
+
+## D25 — `licenseKey` incorrecta: síntoma y diagnóstico
+
+**Síntoma:** `POST /api/license/token` devolvía cuerpo sin `token`; `TOKEN` quedaba vacío y
+todo el proxy de contenido caía en `503`.
+
+**Diagnóstico:** el `license_key_hash` guardado en la plataforma **no** era el HMAC de la
+clave del LMS. La comparación de formatos lo delató:
+
+```
+calc base64: tAmFi9W73enJ6LIiY9MM792sdkpAT/l53PiFoqCtr6E=   (44 chars)
+stored:      89d0ed9ec6e0ed4d9bb4538577c42acc0810825eb2…   (64 chars)
+```
+
+64 caracteres → el almacenamiento es **hex**, no base64. Comparar base64 contra el campo da
+falso aunque las claves fueran iguales.
+
+**Lección:** antes de concluir "la clave es incorrecta", verificar **formato** (`length`,
+alfabeto `[0-9a-f]` vs base64) además del valor. Comparación correcta, sin Node:
+
+```bash
+NEWHASH=$(printf '%s' "$KEY" | openssl dgst -sha256 -hmac "$LICENSE_JWT_SECRET" | awk '{print $NF}')
+```
+
+**Estado: cerrado.** Causa raíz: la `licenseKey` del `.env` del LMS estaba desalineada con
+el `license_key_hash` de `colegio-san-juan`. El primer `UPDATE` falló por ejecutarse en una
+shell sin `set -a; . ./.env` (entorno vacío → psql sin `DATABASE_URL` válida o con otro).
+Repetido en la misma shell que el `SELECT current_database()`, funcionó.
+
+Verificación final (`edudin_platform`, `licenses` en `schools`):
+
+```
+id:      b20ddddd-de2e-45d2-a4e8-9973aacf8dcc   (= EDUDIN_SCHOOL_ID)
+status:  active
+len:     64   es_hex64: t
+prefijo: bc455776dbbb17e6…
+[ "$CALC" = "$STORED" ] → COINCIDE
+```
+
+**Dato de esquema a tener en cuenta:** en producción `schools` no tiene índice único sobre
+`slug` (el bloque `Indexes:` de `\d schools` está vacío). La unicidad de `slug` no está
+garantizada por la BD; los scripts deben usar `WHERE slug=` sobre una fila ya verificada.
+
+**Regla añadida:** nunca emitir `UPDATE` sobre `schools` sin `SELECT current_database()` y
+`\d schools` en la misma shell y con el mismo `DATABASE_URL`. Cargar el entorno con
+`set -a; . ./.env; set +a` **en la misma invocación** que el `psql`, sin excepciones.
+
+---
+
+## D26 — `LICENSE_JWT_SECRET` debe ser idéntico en los tres proyectos
+
+El secreto con el que la plataforma firma el token y el que lo verifica el servidor de
+contenidos debe coincidir byte a byte. El del LMS hoy está **vacío**
+(`sha256` de cadena vacía = `e3b0c442…`).
+
+**Decisión:** sincronizarlo desde `edudin_content/.env` hacia el `.env` del LMS y verificar
+con huella, nunca imprimiendo el secreto:
+
+```bash
+for f in $SRC /path/edudin-platform/.env "$DST"; do
+  v=$(grep -E '^LICENSE_JWT_SECRET=' "$f" | cut -d= -f2-)
+  echo "$f: ${#v} sha=$(printf '%s' "$v" | sha256sum | cut -c1-12)"
+done
+```
+
+Los tres `sha` deben coincidir. **Pendiente de aplicar.**
+
+**Variables del LMS involucradas:** `EDUDIN_PLATFORM_URL` (:3001), `EDUDIN_CONTENT_URL`
+(:3002), `EDUDIN_SCHOOL_ID`, `EDUDIN_LICENSE_KEY`, `LICENSE_JWT_SECRET`. La clave
+`EDUDIN_LICENSE_KEY` es el nombre real usado; `LMS_LICENSE_KEY` no existe.
+
+---
+
+## D27 — Diagnóstico con `openssl` + `psql`, no con heredocs de Node
+
+Dos tropiezos de procedimiento con coste real:
+
+1. **Heredoc en terminal remota.** El bloque `<<'EOF'` con JavaScript se partió en líneas
+   sueltas (`syntax error near unexpected token '('`, `!rows[0]: event not found`). Escribir
+   el script en `/tmp/…/check.mjs` es más robusto que un heredoc largo en shell interactiva.
+2. **`!` en bash interactivo** activa expansión de historial. `set +H` lo desactiva.
+
+**Regla:** verificar licencias y hashes con `openssl` + `psql` en una línea. Menos superficie
+de fallo y diagnóstico más rápido.
+
+---
+
+## D28 — El ciclo de licencia se cierra antes de tocar el esquema
+
+**Orden acordado de la Fase 1↔2:**
+
+```
+0. Verificar/regenerar licenseKey (hash hex)     ← abierto (D25)
+1. Migración 0020: platform_school_id/slug       ← bloqueado por 0
+2. UPDATE schools (link Escuela 3 → Colegio SJ)
+3. ContentClientService: schoolId desde BD
+4. Sincronizar LICENSE_JWT_SECRET (D26)
+5. curl 3001 → token → 3002 → 200               ← criterio de cierre
+6. Caso negativo: escuela sin link → 403
+```
+
+**Criterio de cierre:** `GET localhost:3002/api/content/courses` con `Authorization: Bearer
+<token>` devuelve `HTTP 200` con el JSON de Álgebra. ~~Con eso el contenido licenciado deja de
+depender de `X-Content-Key`.~~ **CUMPLIDO**: `200` con `Algebra`, 2 actividades, v4.
+
+**Motivo del orden:** vincular antes de tener la licencia válida produce `403`/`503`
+ambiguos; no se sabría si falla el link o la clave. Una variable a la vez.
+
+**Pendiente de esta fase:** migración `0020` (`platform_school_id`) y `UPDATE` del link. La
+licencia ya está validada, así que un `403` tras el link sería atribuible **solo** al link.
+
+---
+
+## D29 — `platform_school_id` era un duplicado: se revierte con `0021`
+
+**Bug de diseño:** `0020` añadió `schools.platform_school_id` y `platform_slug` para
+identificar la escuela de la plataforma, **sin comprobar antes** que `schools` ya tenía
+`core_school_id` (`varchar`, `NOT NULL`, `UNIQUE`) exactamente para eso.
+
+```
+core_school_id      | character varying | not null    ← ya existía
+platform_school_id  | uuid              |             ← duplicado de 0020
+```
+
+**De dónde viene la confusión:** la sesión anterior buscó la columna con `\d schools | grep
+school` en un `DATABASE_URL` incorrecto (base de otro proyecto), no la encontró y concluyó
+que había que crear una. El dato ya existía; el diagnóstico estaba sobre la base equivocada.
+
+**Lección:** un `grep` fallido sobre un esquema no prueba ausencia. Antes de crear una
+columna, `SELECT column_name FROM information_schema.columns WHERE table_name='schools'`
+sobre la base confirmada con `current_database()`.
+
+**Migración `0021_drop_platform_duplicate.sql`:** copia `platform_school_id` →
+`core_school_id` solo donde difieran, borra el índice único de `0020` y elimina ambas
+columnas. Idempotente por construcción (`IS DISTINCT FROM`, `DROP ... IF EXISTS`).
+
+**Estado:** archivo en `apps/api/src/db/migrations/` del LMS. **No aplicado** aún — el runner
+no se ejecutó en la sesión.
+
+---
+
+## D30 — La identidad de la escuela sale del JWT, nunca del `.env`
+
+**Decisión:** `ContentClientService` resuelve la escuela en cada petición:
+
+```
+user.schoolId (JWT claim) → SELECT schools.core_school_id WHERE id = $1 → coreSchoolId
+```
+
+Triple validación, en este orden:
+
+1. Sin `schoolId` → `403 "El usuario no pertenece a una escuela con licencia EDUDIN"`
+2. Sin fila o `core_school_id` que no cumpla `^[0-9a-f]{8}-…` → `403 "La escuela no está
+   vinculada a una licencia EDUDIN"`
+3. Token rechazado por `:3001` → `503`
+
+La validación de formato UUID es **la** que separa escuelas vinculadas de locales: las
+creadas localmente guardan `local-<slug>` y caen en el caso 2.
+
+**Motivo de la caché por escuela:** con una sola entrada global, la primera escuela en pedir
+token servía su token a las demás y se veía contenido ajeno. `Map<coreSchoolId, CachedToken>`
++ `Map<coreSchoolId, Promise>` para deduplicar renovaciones en vuelo. Renovación 1 h antes de
+expirar.
+
+---
+
+## D31 — El plan `basic` no puede sincronizar: tres autorizaciones encadenadas
+
+**Hallazgo:** `POST /catalog/sync` con `admin2` (school_admin de una escuela sin licencia)
+devolvió `403 "Tu usuario no tiene permiso de autoría de contenido"` — **antes** de llegar a
+la validación de licencia.
+
+Tres verificaciones independientes, en cascada:
+
+| # | Verificación | Fuente | Mensaje |
+|---|---|---|---|
+| 1 | Rol | `RolesGuard` | `Rol no autorizado` |
+| 2 | Plan `extended` | `canAuthorContent` | `Tu usuario no tiene permiso de autoría de contenido` |
+| 3 | Escuela vinculada | `resolveCoreSchoolId` | `La escuela no está vinculada a una licencia EDUDIN` |
+
+**Consecuencia:** con `plan: "basic"` (caso de Colegio San Juan) **ninguna** escuela puede
+sincronizar. El estado `skipped` de `catalog_sync_log` —diseñado en `CatalogSyncService`— es
+**inalcanzable** hoy, porque la capa 2 corta antes.
+
+**Abierta la decisión:** ¿es el sync función de autoría o de consumo? Si `basic` solo
+consume, sincronizar catálogo le sirve para mostrar actividades. Dos caminos:
+(a) el sync valida licencia pero no plan; (b) `basic` lee en vivo desde `:3002` sin caché.
+
+---
+
+## D32 — El contenido real no es bundle sino enlace externo
+
+**Hallazgo:** `GET /edudin-content/activities/:id/content` devolvió
+
+```json
+{"id":"c3a670e4-…","type":"reading","title":"Numeros",
+ "entryUrl":"https://docs.edudin.com","resources":[]}
+```
+
+Y `SELECT count(*) FROM activities_cache WHERE payload->>'entryUrl' LIKE '/api/media/%'`
+devolvió **0 filas**.
+
+**Conclusiones:**
+
+- `hasContent: true` significa «existe algo que abrir», **no** «hay bundle empaquetado».
+- Todas las actividades del catálogo actual apuntan a URLs absolutas externas.
+- La reescritura `startsWith("/api/media/")` no se activa nunca.
+- El proxy de binarios (`rawGet` + `/edudin-content/media/:assetId/*path`) es **especulativo**:
+  implementado y compilado, sin tráfico real que lo ejercite.
+
+**Implicación de producto:** si todo el contenido es externo, el LMS es un **catálogo con
+enlaces**, no un reproductor de bundles. El visor debe clasificar el `entryUrl` en tres casos
+—`bundle` (relativo `/api/media/`), `external-link` (`http…`), `inline`— y decidir por tipo.
+El `<iframe>` directo a `docs.edudin.com` fallará si el origen envía `X-Frame-Options: DENY`
+(deuda 3).
+
+---
+
+## D33 — Vite elimina `/api` antes de reenviar al backend
+
+**Bug operativo con coste alto:** `curl localhost:3000/api/auth/login` → `404 Cannot POST
+/api/auth/login`, mientras el navegador iniciaba sesión sin problema.
+
+**Causa:** `vite.config.ts` del LMS:
+
+```ts
+proxy: { "/api": { target: "http://localhost:3000",
+                   rewrite: (path) => path.replace(/^\/api/, "") } }
+```
+
+`/api/auth/login` llega al backend como `/auth/login`. El backend **no tiene**
+`setGlobalPrefix`; cada controller declara el suyo (`auth`, `catalog`, `edudin-content`).
+
+**Rutas reales:**
+
+```
+POST /auth/login
+GET  /catalog/courses
+POST /catalog/sync
+GET  /edudin-content/courses
+GET  /edudin-content/license
+GET  /edudin-content/media/:assetId/*path
+```
+
+**Lección:** cuando el frontend funciona y `curl` da `404`, la diferencia está en el proxy.
+Verificar `server.proxy.rewrite` antes de sospechar del controller.
+
+---
+
+## D34 — Argon2 con contraseña que arrastra espacio: verificar contra el hash
+
+**Síntoma:** el navegador entraba con `maestro1@escuela3.com`, `curl` devolvía `401
+Credenciales inválidas`. `TOKEN_A` quedaba vacío (`len=0`).
+
+**Diagnóstico:** en lugar de adivinar, `argon2.verify()` contra el hash real:
+
+```bash
+psql "$DATABASE_URL" -tAc "SELECT password_hash FROM users WHERE email='…';" > /tmp/h.txt
+node -e "
+const a=require('argon2'),fs=require('fs');
+const h=fs.readFileSync('/tmp/h.txt','utf8').trim();
+for (const p of ['NuevaPass123!',' NuevaPass123!','passwd'])
+  a.verify(h,p).then(ok=>console.log(JSON.stringify(p),ok));
+"
+```
+
+Resultado: `" NuevaPass123!"` → `true`. **La contraseña tiene un espacio inicial.**
+
+**Regla:** ante un `401` que contradice al navegador, verificar con `argon2.verify` directo.
+Es una llamada y elimina toda ambigüedad. Las contraseñas del LMS son `argon2id`, 97 chars,
+`argon2.hash(pwd)` sin opciones.
+
+---
+
+## D35 — Los `$` de un hash argon2 rompen shell y `psql -v`
+
+**Dos fallos de procedimiento, misma causa:**
+
+1. `node -e "…hash('Prueba403' \"$HASH\")…"` → la shell expandió `$HASH` dentro de las
+   comillas dobles y el `$argon2id$v=19$m=…` se reinterpretó como variables → `SyntaxError`.
+2. `psql -v h="$HASH" -c "… password_hash = :'h'"` → mismo problema, `syntax error at or
+   near ":"`.
+3. `printf '%q' "$HASH"` → escapa para **shell**, no para SQL; metió `\,` y `\$` →
+   `syntax error at or near "\"`.
+
+**Solución que funciona:** el hash nunca pasa por la línea de comandos. De `node` a variable
+de entorno, escapado en JS (`'` → `''`), y a `psql` por `stdin`:
+
+```bash
+export HASH=$(node -e "require('argon2').hash('X').then(h=>process.stdout.write(h))")
+node -e "const h=process.env.HASH.replace(/'/g,\"''\");
+process.stdout.write(\"UPDATE users SET password_hash = '\"+h+\"' WHERE email='…';\")" \
+  | psql "$DATABASE_URL"
+```
+
+**Regla:** todo comando con un hash argon2 va en un `.sh` con heredoc `<<'SCRIPT'`, nunca
+pegado directo en la terminal. `printf '%q'` es para shell, no para SQL.
+
+---
+
+## D36 — `ContentClientService` se inyecta un módulo, no se duplica
+
+`EdudinContentModule` exporta `ContentClientService`; `CatalogModule` lo importa para que
+`CoreCatalogHttp` lo inyecte. Riesgo: si también se registra en `AppModule`, Nest crea **dos
+instancias** y cada una mantiene su propia caché de tokens (peticiones duplicadas a `:3001`,
+no rotas). Alternativa más limpia si aparece el caso: `@Global()` en el módulo y quitar el
+`imports`.
+
+**Sobre `CoreCatalogHttp`:** el `:3002` no expone `updatedAt` por curso. Se usa el instante
+de sincronización; como el contenido transferido es inmutable, un valor aproximado no genera
+falsos positivos de «cambio».
+
+---
+
 ## Deuda técnica abierta
 
 | # | Tema | Detalle |
@@ -389,9 +848,17 @@ navegador ──/api/edudin-content/*──▶ LMS :3000 ──X-Content-Key─�
 | 2 | `404` vs `503` en `ContentClientService` | Un `404` del servidor de contenidos (actividad sin contenido) se propaga como `503 Service Unavailable`. Debería llegar como `404`. |
 | 3 | Iframe bloqueado | Algunos dominios envían `X-Frame-Options: DENY`. El visor debe mostrar un aviso en lugar de un iframe en blanco. |
 | 4 | Curso "Fracciones" inconsistente | Quedó `transferred` con actividades `draft`/`in_review`: se transfirió sin aprobar. |
-| 5 | Reset de contraseña en el LMS | El admin genera temporal sin SMTP, la ve en pantalla, pero el login la rechaza. Sospechas: el hash no se persiste, o `pin_hash` prevalece. |
-| 6 | Licencia de escuela | `maestro1@escuela3.com` no accede al contenido EDUDIN: verificar `licenses.plan/status/expires_at` para `escuela3`. |
+| 5 | Reset de contraseña en el LMS | **Resuelto parcialmente**: las contraseñas son `argon2id` y pueden arrastrar espacios (D34). El reset del admin sigue sin verificar. |
+| 6 | Licencia de escuela | ~~`maestro1@escuela3.com` no accede~~ **Resuelto**: sí accede, `200` con Álgebra v4 (D30). Su contraseña tiene un espacio inicial. |
 | 7 | Aprobación en lote | "Aprobar todas" del panel admin llama N veces al endpoint individual. Correcto (sin atajo privilegiado), pero N peticiones. |
+| 8 | Link plataforma↔LMS | ~~Migración `0020` sin aplicar~~ **Superado por D29**: `0020` aplicada y ahora revertida por `0021` (pendiente de ejecutar). |
+| 9 | `licenseKey` LMS | ~~El `.env` del LMS no corresponde al `license_key_hash`~~ **Resuelto** (D25): `COINCIDE` con `bc455776…` sobre `b20ddddd-…`. |
+| 10 | `LICENSE_JWT_SECRET` LMS | ~~Vacío en el `.env` del LMS~~ **Resuelto**: alineado, `sha=5870f75dc78c` en los tres. |
+| 11 | Migración `0021` sin aplicar | `0021_drop_platform_duplicate.sql` copiado al LMS, **no ejecutado**. Deja `core_school_id` como única fuente de verdad. |
+| 12 | Sync inalcanzable con plan `basic` | El chequeo de `canAuthorContent` corta antes del de licencia. `skipped` nunca se alcanza (D31). Decisión de producto pendiente. |
+| 13 | Proxy de binarios sin ejercicio | Ninguna actividad tiene `entryUrl` relativo `/api/media/…` (D32). Implementado pero nunca probado con tráfico real. |
+| 14 | `entryUrl` externo y `X-Frame-Options` | `docs.edudin.com` no es bundle. Verificar cabeceras antes de decidir iframe vs enlace nuevo (D32, deuda 3). |
+| 15 | `ContentClientService` con doble instancia | Si `EdudinContentModule` se registra en `AppModule` y en `CatalogModule` (D36). |
 
 ---
 
@@ -443,6 +910,91 @@ navegador ──/api/edudin-content/*──▶ LMS :3000 ──X-Content-Key─�
 | Rechazo zip-slip | **pendiente de probar** |
 | Rechazo ZIP sin `index.html` | **pendiente de probar** |
 | Fallback SPA en lectura | **pendiente de probar** |
+
+---
+
+### Vinculación plataforma ↔ LMS y licencia (D24–D28)
+
+| Prueba | Resultado |
+|---|---|
+| Colegio San Juan existe en `schools` de la plataforma | OK (`b20ddddd-…`, `active`) |
+| Formato de `license_key_hash` | hex/64 chars (no base64) |
+| `openssl dgst -hmac` vs hash guardado | **COINCIDE** tras regenerar (`bc455776…`, hex 64) |
+| `UPDATE schools SET license_key_hash` | OK en la shell con `.env` cargado (el intento previo falló por entorno) |
+| `license_key_hash` formato | `text`, 64 chars hex, verificado con regex `^[0-9a-f]{64}$` |
+| Escuelas del LMS inventariadas | Escuela 3 EDUDIN (licencia+alumnos), EDUDIN (dummy), Escuela Test 2 (sin licencia) |
+| Migración `platform_school_id` | pendiente |
+| `LICENSE_JWT_SECRET` alineado en los 3 `.env` | **OK**: len=51, sha=`5870f75dc78c` (plataforma, contenidos, LMS) |
+| `POST :3001/api/license/token` → token | **OK**, `{"token":"eyJ…"}` con `sub=b20ddddd-…`, `plan=basic`, `scope=content:read`, exp +24 h |
+| `GET :3002/api/content/courses` con Bearer | **OK, HTTP 200**: curso `Algebra`, `activityCount=2`, `version=4` |
+
+**Ciclo licenciado cerrado:** `:3001` firma → `:3002` verifica → contenido servido sin
+`X-Content-Key`. El `sub` del JWT confirma que el token es de Colegio San Juan.
+
+---
+
+### Integración con el LMS y licencia por escuela (D29–D36)
+
+Inventario real de `lms_edudin.schools` (base confirmada con `SELECT current_database()`):
+
+| slug | name | `core_school_id` | Licencia |
+|---|---|---|---|
+| `edudin` | EDUDIN | `local-edudin` | No (`403`) |
+| `escuela-benito-juarez` | Escuela 3 EDUDIN | `b20ddddd-de2e-45d2-a4e8-9973aacf8dcc` | Sí (`basic`) |
+| `escuela-test-2` | Escuela Test 2 | `local-escuela-test-2` | No (`403`) |
+
+| Prueba | Resultado |
+|---|---|
+| `npx tsc --noEmit` tras la refactorización | OK |
+| `POST /auth/login` con `maestro1@escuela3.com` | `200`, `accessToken` de 345 chars (contraseña con espacio inicial, D34) |
+| `GET /edudin-content/courses` como `escuela-benito-juarez` | **`200`**: `Algebra` (v4, 2 actividades) + `Fracciones: introducción` (v2) |
+| `GET /edudin-content/courses/:id/activities` (Álgebra) | **`200`**: `Numeros` (reading), `trigonometria` (quiz), ambos `hasContent: true` |
+| `GET /edudin-content/license` | **`200`**: `{"plan":"basic","expiresAt":"2026-12-13T18:08:22.000Z","canAuthorContent":false}` |
+| `POST /auth/login` con `admin2@escuela-test2.com` (hash regenerado) | `200`, `accessToken` de 356 chars |
+| `GET /edudin-content/courses` como `escuela-test-2` | **`403`**: `{"message":"La escuela no está vinculada a una licencia EDUDIN"}` |
+| `POST /catalog/sync` con `admin2` | `403` **"sin permiso de autoría"** — corta en la capa 2, no en licencia (D31) |
+| `POST /catalog/sync` con `maestro1` | `403` "Rol no autorizado" (`teacher`, no `school_admin`) |
+| `catalog_sync_log` | 3 filas `success`, `courses_synced=2`, de una ejecución previa válida |
+| `GET /edudin-content/activities/:id/content` | `200`, `entryUrl: "https://docs.edudin.com"`, `resources: []` (D32) |
+| Actividades con `entryUrl LIKE '/api/media/%'` | **0 filas** — el proxy de binarios no tiene tráfico |
+
+**Conclusión:** la licencia por escuela está probada en ambos sentidos (`200` / `403`) y la
+sincronización de catálogo funciona (`2` cursos, `4` actividades desde `:3002`). El bloqueo
+remanente no es técnico sino de **modelo de licencias** (`basic` vs autoría) y de **tipo de
+contenido** (enlaces externos, no bundles).
+
+---
+
+## Próxima sesión — orden de trabajo
+
+```bash
+# 0. Contexto mínimo: leer D29–D36 de este archivo. No hace falta el hilo anterior.
+# 1. Compilar y aplicar la reversión
+cd /home/rauljacinto/lms-dinamico/vite-project/apps/api
+npx tsc --noEmit -p tsconfig.json
+set -a; . ./.env; set +a
+node scripts/apply-sql-migrations.mjs
+psql "$DATABASE_URL" -c "\d schools" | grep -iE "platform|core_school"   # solo core_school_id
+
+# 2. Decidir D31: ¿el plan basic sincroniza?
+grep -rn "canAuthorContent\|permiso de autoría" src/ --include="*.ts"
+
+# 3. Tipo de contenido real
+psql "$DATABASE_URL" -c "
+SELECT payload->>'type', count(*),
+       count(*) FILTER (WHERE payload->>'entryUrl' LIKE 'http%') AS externos
+FROM activities_cache GROUP BY 1;"
+
+# 4. ¿Iframe posible?
+curl -s -I https://docs.edudin.com | grep -iE "HTTP/|x-frame|content-security"
+
+# 5. Registrar el `entryUrl` externo en el visor del frontend
+grep -rn "edudin-content\|entryUrl\|iframe" ../web/src --include="*.tsx" | head
+```
+
+**Regla de arranque:** `cd` al proyecto del LMS y `SELECT current_database()` **antes** de
+cualquier `psql` o `curl`. La sesión se perdió tiempo con comandos ejecutados sobre la base y
+el backend equivocados (D33, D29).
 
 ---
 
