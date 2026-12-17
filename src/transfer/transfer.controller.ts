@@ -8,6 +8,7 @@ import {
 } from "@nestjs/common";
 import {
   IsArray,
+  IsIn,
   IsInt,
   IsObject,
   IsOptional,
@@ -56,6 +57,13 @@ class TransferActivityDto {
   @IsInt()
   @Min(0)
   position!: number;
+
+  /** Destinatario: student | family | teacher (alumno por defecto). */
+  @IsOptional()
+  @IsIn(["student", "family", "teacher"], {
+    message: "audience debe ser student, family o teacher",
+  })
+  audience?: string;
 
   /** Id del item de catalogo con el contenido real (opcional). */
   @IsOptional()

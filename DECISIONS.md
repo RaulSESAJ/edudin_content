@@ -1030,6 +1030,8 @@ docker exec -i lms-pg psql -U postgres -d edudin_content \
   < src/db/migrations/0001_admin_roles.sql
 docker exec -i lms-pg psql -U postgres -d edudin_content \
   < src/db/migrations/0002_bundle_kind.sql
+docker exec -i lms-pg psql -U postgres -d edudin_content \
+  < src/db/migrations/0002_transferred_study_plans.sql
 
 npm run seed          # crea admin y creator
 
@@ -1038,6 +1040,67 @@ set -a && . ./.env && set +a && node dist/main   # http://localhost:3002
 ```
 
 Desarrollo con recarga: `npx nest start --watch` (API) y `npx vite` (frontpage :5174, proxy a 3002).
+
+---
+
+## D49 — Planes de estudio transferidos (push plataforma → :3002 → LMS)
+
+**Decisión:** el servidor de contenidos almacena y sirve los planes de estudio
+oficiales, además de los cursos. La plataforma **empuja** el plan con
+`POST /api/admin/transferred-study-plans` (patrón idéntico a
+`/api/admin/transferred-courses`, con `X-Content-Key`). El LMS los lee con
+`GET /api/content/study-plans` (con `LicenseGuard`, como el resto de
+`/api/content/*`).
+
+**Por qué push y no pull:** reproduce el flujo ya existente de
+`transferred_courses`. Un solo mecanismo de sincronización (la plataforma
+empuja, el contenido es inmutable y versionado). El pull añadiría al `:3002`
+una dependencia saliente hacia `:3001` que hoy no tiene.
+
+**Esquema (migración `0002_transferred_study_plans.sql`):**
+
+```
+transferred_study_plans       (id, source_plan_id UNIQUE, name, kind,
+                               level, is_official, version, transferred_at)
+transferred_study_plan_items  (id, plan_id FK CASCADE, grade,
+                               subject_name, sort_order)
+```
+
+**Upsert idempotente** por `source_plan_id` (igual que `source_course_id`):
+reenviar el mismo plan incrementa `version` y **reemplaza** todos los items
+dentro de una transacción. El contenido no se edita parcialmente.
+
+**Forma que expone `GET /api/content/study-plans`:**
+
+```json
+[{ "id": "uuid", "name": "…", "kind": "official", "level": "primaria",
+   "isOfficial": true,
+   "items": [{ "grade": 1, "subject": "Matemáticas", "sortOrder": 0 }] }]
+```
+
+`subject` es el **nombre** de la materia (no un id), que es lo que el LMS
+necesita para componer la malla de un grado. El materializador del LMS
+(`PlanMaterializerService`) aplica estos planes a `grade_subjects` y vincula
+los cursos (`transferred_courses`) por materia.
+
+**Piezas en `edudin_content`:**
+
+| Archivo | Rol |
+|---|---|
+| `src/db/schema.ts` | tablas `transferredStudyPlans` + `transferredStudyPlanItems` |
+| `src/transfer/study-plans-transfer.service.ts` | upsert idempotente + `list()` |
+| `src/transfer/study-plans-transfer.controller.ts` | `POST/GET /api/admin/transferred-study-plans` |
+| `src/transfer/transfer.module.ts` | registra controller + service |
+| `src/catalog-read/catalog-read.controller.ts` | `GET /api/content/study-plans` |
+| `src/catalog-read/catalog-read.service.ts` | `listStudyPlans()` |
+
+**Pendiente (fuera de este repo):** la **plataforma** aún no tiene un
+`POST /study-plans/:id/transfer` que haga el POST al `:3002`. Sin eso, el
+endpoint de lectura devuelve `[]` (el LMS lo tolera) hasta que algo
+empuje planes.
+
+**Verificado:** `tsc --noEmit` limpio; migración `0002_transferred_study_plans.sql`
+aplicada en `edudin_content` (CREATE TABLE/INDEX/COMMENT OK).
 
 ---
 

@@ -1,13 +1,15 @@
 import { Module } from "@nestjs/common";
 import { TransferController } from "./transfer.controller";
 import { TransferService } from "./transfer.service";
+import { StudyPlansTransferController } from "./study-plans-transfer.controller";
+import { StudyPlansTransferService } from "./study-plans-transfer.service";
 
 /**
- * Recepcion de cursos transferidos desde la plataforma.
+ * Recepcion de cursos y planes de estudio transferidos desde la plataforma.
  */
 @Module({
-  controllers: [TransferController],
-  providers: [TransferService],
-  exports: [TransferService],
+  controllers: [TransferController, StudyPlansTransferController],
+  providers: [TransferService, StudyPlansTransferService],
+  exports: [TransferService, StudyPlansTransferService],
 })
 export class TransferModule {}

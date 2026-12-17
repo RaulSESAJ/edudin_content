@@ -316,6 +316,8 @@ export const transferredActivities = pgTable(
     description: text("description"),
     durationMinutes: integer("duration_minutes"),
     position: integer("position").notNull().default(0),
+    /** Destinatario: student | family | teacher (alumno por defecto). */
+    audience: varchar("audience", { length: 16 }).notNull().default("student"),
 
     /**
      * Contenido de la actividad. Nulo para tipos sin contenido propio.
@@ -347,3 +349,56 @@ export const transferredActivities = pgTable(
     ),
   ],
 );
+
+/* ------------------------------------------------------------------ *
+ * Planes de estudio transferidos (D49)
+ *
+ * Un plan oficial define, por grado, la lista ordenada de materias.
+ * El LMS lo usa para componer la malla de un grado y vincular los cursos
+ * de contenido (transferred_courses) por materia.
+ * ------------------------------------------------------------------ */
+
+export const transferredStudyPlans = pgTable(
+  "transferred_study_plans",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    /** Id del plan en edudin-platform. */
+    sourcePlanId: uuid("source_plan_id").notNull(),
+    name: varchar("name", { length: 256 }).notNull(),
+    /** "official" | "custom" */
+    kind: varchar("kind", { length: 32 }).notNull().default("official"),
+    level: varchar("level", { length: 32 }).notNull(),
+    isOfficial: boolean("is_official").notNull().default(true),
+    version: integer("version").notNull().default(1),
+    transferredAt: timestamp("transferred_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("transferred_study_plans_source_uniq").on(t.sourcePlanId),
+  ],
+);
+
+/** Item de un plan: una materia dentro de un grado, ordenada. */
+export const transferredStudyPlanItems = pgTable(
+  "transferred_study_plan_items",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    planId: uuid("plan_id")
+      .notNull()
+      .references(() => transferredStudyPlans.id, { onDelete: "cascade" }),
+    grade: integer("grade").notNull(),
+    subjectName: varchar("subject_name", { length: 128 }).notNull(),
+    sortOrder: integer("sort_order").notNull().default(0),
+  },
+  (t) => [
+    index("transferred_study_plan_items_plan_idx").on(t.planId),
+    index("transferred_study_plan_items_grade_idx").on(t.grade),
+  ],
+);
+
+export type TransferredStudyPlan = typeof transferredStudyPlans.$inferSelect;
+export type NewTransferredStudyPlan =
+  typeof transferredStudyPlans.$inferInsert;
+export type TransferredStudyPlanItem =
+  typeof transferredStudyPlanItems.$inferSelect;

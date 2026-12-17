@@ -14,6 +14,8 @@ interface IncomingActivity {
   description?: string | null;
   durationMinutes?: number | null;
   position: number;
+  /** student | family | teacher (alumno por defecto). */
+  audience?: string | null;
   catalogItemId?: string | null;
   /**
    * Config libre de la plataforma (vimeoUrl, pdfUrl, wsUrl, quizId...).
@@ -153,6 +155,7 @@ export class TransferService {
           description: a.description ?? null,
           durationMinutes: a.durationMinutes ?? null,
           position: a.position,
+          audience: a.audience ?? "student",
           catalogItemId: a.catalogItemId ?? null,
           externalConfig: a.externalConfig ?? null,
         });

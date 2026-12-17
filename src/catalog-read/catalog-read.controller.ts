@@ -35,6 +35,12 @@ export class CatalogReadController {
     return this.catalog.listCourses();
   }
 
+  /** Planes de estudio (D49): oficial y por grado/materia. */
+  @Get("study-plans")
+  listStudyPlans() {
+    return this.catalog.listStudyPlans();
+  }
+
   @Get("courses/:id/activities")
   listActivities(@Param("id", ParseUUIDPipe) id: string) {
     return this.catalog.listActivities(id);
